@@ -661,7 +661,9 @@ namespace TestDoc
             FloatValue = 2.55f,
             DoubleValue = 1234.56789,
             UnsignedIntegerValue = UInt32.MaxValue,
-            IntArrayValue = new[] { 1, 2, 3, 4 }
+            IntArrayValue = new[] { 1, 2, 3, 4 },
+            StringArrayValue = new[] { "One", "Two", null, "Three" },
+            TypeArrayValue = new[] { typeof(string), typeof(int) }
             )]
         public void AttributeValueTest()
         {
