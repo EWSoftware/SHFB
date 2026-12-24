@@ -5,54 +5,75 @@
 
 // Change history:
 // 11/23/2013 - EFW - Cleared out the conditional statements and dead code
+// 12/24/2026 - EFW - Added alternate location check for fusion.dll when using dotnet build
 
 // Ignore Spelling: Buf
 
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace System.Compiler
+namespace System.Compiler;
+
+public static class GlobalAssemblyCache
 {
-    public static class GlobalAssemblyCache
+    private const uint GAC = 2;
+
+    private static readonly object Lock = new();
+    private static bool FusionLoaded;
+
+    /// <summary>
+    /// Returns the original location of the corresponding assembly if available, otherwise returns the
+    /// location of the shadow copy.  If the corresponding assembly is not in the GAC, null is returned.
+    /// </summary>
+    public static string GetLocation(AssemblyReference assemblyReference)
     {
-        private const uint GAC = 2;
-
-        private static readonly object Lock = new();
-        private static bool FusionLoaded;
-
-        /// <summary>
-        /// Returns the original location of the corresponding assembly if available, otherwise returns the
-        /// location of the shadow copy.  If the corresponding assembly is not in the GAC, null is returned.
-        /// </summary>
-        public static string GetLocation(AssemblyReference assemblyReference)
+        if(assemblyReference == null)
         {
-            if(assemblyReference == null)
-            {
-                Debug.Fail("assemblyReference == null");
-                return null;
-            }
+            Debug.Fail("assemblyReference == null");
+            return null;
+        }
 
-            // Linux does not have GAC, return null
-            if(Environment.OSVersion.Platform == PlatformID.Unix)
-            {
-                Debug.WriteLine($"Linux cannot resolve GAC references for assembly: {assemblyReference.Name}");
-                return null;
-            }
+        // Linux does not have GAC, return null
+        if(Environment.OSVersion.Platform == PlatformID.Unix)
+        {
+            Debug.WriteLine($"Linux cannot resolve GAC references for assembly: {assemblyReference.Name}");
+            return null;
+        }
 
-            lock(GlobalAssemblyCache.Lock)
+        lock(GlobalAssemblyCache.Lock)
+        {
+            if(!GlobalAssemblyCache.FusionLoaded)
             {
-                if(!GlobalAssemblyCache.FusionLoaded)
+                GlobalAssemblyCache.FusionLoaded = true;
+                Reflection.Assembly systemAssembly = typeof(object).Assembly;
+                string fusionDLL = Path.Combine(Path.GetDirectoryName(systemAssembly.Location), "fusion.dll");
+
+                if(!File.Exists(fusionDLL))
                 {
-                    GlobalAssemblyCache.FusionLoaded = true;
-                    System.Reflection.Assembly systemAssembly = typeof(object).Assembly;
-                    ////^ assume systemAssembly != null && systemAssembly.Location != null;
-                    string dir = Path.GetDirectoryName(systemAssembly.Location);
-                    ////^ assume dir != null;
-                    GlobalAssemblyCache.LoadLibrary(Path.Combine(dir, "fusion.dll"));
+                    // fusion.dll may not exist if using dotnet build so fall back to the framework folder
+                    fusionDLL = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                        "Microsoft.NET", Environment.Is64BitProcess ? "Framework64" : "Framework");
+
+                    string subfolder = Directory.EnumerateDirectories(fusionDLL, "v4*").OrderByDescending(
+                        d => d).LastOrDefault() ?? String.Empty;
+
+                    fusionDLL = Path.Combine(fusionDLL, subfolder, "fusion.dll");
+
+                    if(!File.Exists(fusionDLL))
+                    {
+                        Debug.WriteLine($"Unable to locate fusion.dll.  Cannot resolve GAC references for assembly: {assemblyReference.Name}");
+                        return null;
+                    }
                 }
 
+                GlobalAssemblyCache.LoadLibrary(fusionDLL);
+            }
+
+            try
+            {
                 CreateAssemblyEnum(out IAssemblyEnum assemblyEnum, null, null, GAC, 0);
 
                 if(assemblyEnum == null)
@@ -73,246 +94,251 @@ namespace System.Compiler
                         return aName.GetLocation();
                     }
                 }
-
+            }
+            catch(DllNotFoundException)
+            {
+                Debug.WriteLine($"Unable to load fusion.dll.  Cannot resolve GAC references for assembly: {assemblyReference.Name}");
                 return null;
             }
+
+            return null;
         }
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
-        private static extern IntPtr LoadLibrary(string lpFileName);
-
-        [DllImport("fusion.dll", CharSet = CharSet.Auto)]
-        private static extern int CreateAssemblyEnum(out IAssemblyEnum ppEnum, IApplicationContext pAppCtx,
-            IAssemblyName pName, uint dwFlags, int pvReserved);
     }
 
-    internal class AssemblyName
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)]
+    private static extern IntPtr LoadLibrary(string lpFileName);
+
+    [DllImport("fusion.dll", CharSet = CharSet.Auto)]
+    private static extern int CreateAssemblyEnum(out IAssemblyEnum ppEnum, IApplicationContext pAppCtx,
+        IAssemblyName pName, uint dwFlags, int pvReserved);
+}
+
+internal class AssemblyName
+{
+    private readonly IAssemblyName/*!*/ assemblyName;
+
+    internal AssemblyName(IAssemblyName/*!*/ assemblyName)
     {
-        private readonly IAssemblyName/*!*/ assemblyName;
+        this.assemblyName = assemblyName;
+    }
 
-        internal AssemblyName(IAssemblyName/*!*/ assemblyName)
+    internal string/*!*/ Name => this.ReadString(ASM_NAME.NAME);
+
+    internal Version Version
+    {
+        get
         {
-            this.assemblyName = assemblyName;
+            int major = this.ReadUInt16(ASM_NAME.MAJOR_VERSION);
+            int minor = this.ReadUInt16(ASM_NAME.MINOR_VERSION);
+            int build = this.ReadUInt16(ASM_NAME.BUILD_NUMBER);
+            int revision = this.ReadUInt16(ASM_NAME.REVISION_NUMBER);
+            return new Version(major, minor, build, revision);
         }
+    }
 
-        internal string/*!*/ Name => this.ReadString(ASM_NAME.NAME);
+    internal string/*!*/ Culture => this.ReadString(ASM_NAME.CULTURE);
 
-        internal Version Version
-        {
-            get
-            {
-                int major = this.ReadUInt16(ASM_NAME.MAJOR_VERSION);
-                int minor = this.ReadUInt16(ASM_NAME.MINOR_VERSION);
-                int build = this.ReadUInt16(ASM_NAME.BUILD_NUMBER);
-                int revision = this.ReadUInt16(ASM_NAME.REVISION_NUMBER);
-                return new Version(major, minor, build, revision);
-            }
-        }
+    internal byte[]/*!*/ PublicKeyToken => this.ReadBytes(ASM_NAME.PUBLIC_KEY_TOKEN);
 
-        internal string/*!*/ Culture => this.ReadString(ASM_NAME.CULTURE);
-
-        internal byte[]/*!*/ PublicKeyToken => this.ReadBytes(ASM_NAME.PUBLIC_KEY_TOKEN);
-
-        internal string StrongName
-        {
-            get
-            {
-                uint size = 0;
-                this.assemblyName.GetDisplayName(null, ref size, (uint)AssemblyNameDisplayFlags.ALL);
-                
-                if(size == 0)
-                    return "";
-                
-                StringBuilder strongName = new((int)size);
-                
-                this.assemblyName.GetDisplayName(strongName, ref size, (uint)AssemblyNameDisplayFlags.ALL);
-                
-                return strongName.ToString();
-            }
-        }
-
-        internal string/*!*/ CodeBase => this.ReadString(ASM_NAME.CODEBASE_URL);
-
-        public override string ToString()
-        {
-            return this.StrongName;
-        }
-
-        internal string GetLocation()
-        {
-            CreateAssemblyCache(out IAssemblyCache assemblyCache, 0);
-
-            if(assemblyCache == null)
-                return null;
-
-            ASSEMBLY_INFO assemblyInfo = new()
-            {
-                cbAssemblyInfo = (uint)Marshal.SizeOf(typeof(ASSEMBLY_INFO))
-            };
-
-            assemblyCache.QueryAssemblyInfo(ASSEMBLYINFO_FLAG.VALIDATE | ASSEMBLYINFO_FLAG.GETSIZE, this.StrongName, ref assemblyInfo);
-            
-            if(assemblyInfo.cbAssemblyInfo == 0)
-                return null;
-            
-            assemblyInfo.pszCurrentAssemblyPathBuf = new string(new char[assemblyInfo.cchBuf]);
-            assemblyCache.QueryAssemblyInfo(ASSEMBLYINFO_FLAG.VALIDATE | ASSEMBLYINFO_FLAG.GETSIZE, this.StrongName, ref assemblyInfo);
-            String value = assemblyInfo.pszCurrentAssemblyPathBuf;
-            
-            return value;
-        }
-
-        private string/*!*/ ReadString(uint assemblyNameProperty)
+    internal string StrongName
+    {
+        get
         {
             uint size = 0;
-            this.assemblyName.GetProperty(assemblyNameProperty, IntPtr.Zero, ref size);
-            if(size == 0 || size > Int16.MaxValue)
-                return String.Empty;
-            IntPtr ptr = Marshal.AllocHGlobal((int)size);
-            this.assemblyName.GetProperty(assemblyNameProperty, ptr, ref size);
-            String str = Marshal.PtrToStringUni(ptr);
-            ////^ assume str != null;
-            Marshal.FreeHGlobal(ptr);
-            return str;
-        }
-
-        private ushort ReadUInt16(uint assemblyNameProperty)
-        {
-            uint size = 0;
-            this.assemblyName.GetProperty(assemblyNameProperty, IntPtr.Zero, ref size);
-            IntPtr ptr = Marshal.AllocHGlobal((int)size);
-            this.assemblyName.GetProperty(assemblyNameProperty, ptr, ref size);
-            ushort value = (ushort)Marshal.ReadInt16(ptr);
-            Marshal.FreeHGlobal(ptr);
-            return value;
-        }
-
-        private byte[]/*!*/ ReadBytes(uint assemblyNameProperty)
-        {
-            uint size = 0;
-            this.assemblyName.GetProperty(assemblyNameProperty, IntPtr.Zero, ref size);
-            IntPtr ptr = Marshal.AllocHGlobal((int)size);
-            this.assemblyName.GetProperty(assemblyNameProperty, ptr, ref size);
-            byte[] value = new byte[(int)size];
-            Marshal.Copy(ptr, value, 0, (int)size);
-            Marshal.FreeHGlobal(ptr);
-            return value;
-        }
-
-        [DllImport("fusion.dll", CharSet = CharSet.Auto)]
-        private static extern int CreateAssemblyCache(out IAssemblyCache ppAsmCache, uint dwReserved);
-
-        private static class ASM_NAME
-        {
-            public const uint PUBLIC_KEY = 0;
-            public const uint PUBLIC_KEY_TOKEN = 1;
-            public const uint HASH_VALUE = 2;
-            public const uint NAME = 3;
-            public const uint MAJOR_VERSION = 4;
-            public const uint MINOR_VERSION = 5;
-            public const uint BUILD_NUMBER = 6;
-            public const uint REVISION_NUMBER = 7;
-            public const uint CULTURE = 8;
-            public const uint PROCESSOR_ID_ARRAY = 9;
-            public const uint OSINFO_ARRAY = 10;
-            public const uint HASH_ALGID = 11;
-            public const uint ALIAS = 12;
-            public const uint CODEBASE_URL = 13;
-            public const uint CODEBASE_LASTMOD = 14;
-            public const uint NULL_PUBLIC_KEY = 15;
-            public const uint NULL_PUBLIC_KEY_TOKEN = 16;
-            public const uint CUSTOM = 17;
-            public const uint NULL_CUSTOM = 18;
-            public const uint MVID = 19;
-            public const uint _32_BIT_ONLY = 20;
-        }
-
-        [Flags]
-        internal enum AssemblyNameDisplayFlags
-        {
-            VERSION = 0x01,
-            CULTURE = 0x02,
-            PUBLIC_KEY_TOKEN = 0x04,
-            PROCESSORARCHITECTURE = 0x20,
-            RETARGETABLE = 0x80,
-            ALL = VERSION | CULTURE | PUBLIC_KEY_TOKEN | PROCESSORARCHITECTURE | RETARGETABLE
-        }
-
-        private class ASSEMBLYINFO_FLAG
-        {
-            private ASSEMBLYINFO_FLAG() { }
-            public const uint VALIDATE = 1;
-            public const uint GETSIZE = 2;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ASSEMBLY_INFO
-        {
-            public uint cbAssemblyInfo;
-            public uint dwAssemblyFlags;
-            public ulong uliAssemblySizeInKB;
-            [MarshalAs(UnmanagedType.LPWStr)]
-            public string pszCurrentAssemblyPathBuf;
-            public uint cchBuf;
-        }
-
-        [ComImport(), Guid("E707DCDE-D1CD-11D2-BAB9-00C04F8ECEAE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface IAssemblyCache
-        {
-            [PreserveSig()]
-            int UninstallAssembly(uint dwFlags, [MarshalAs(UnmanagedType.LPWStr)] string pszAssemblyName, IntPtr pvReserved, int pulDisposition);
-            [PreserveSig()]
-            int QueryAssemblyInfo(uint dwFlags, [MarshalAs(UnmanagedType.LPWStr)] string pszAssemblyName, ref ASSEMBLY_INFO pAsmInfo);
-            [PreserveSig()]
-            int CreateAssemblyCacheItem(uint dwFlags, IntPtr pvReserved, out object ppAsmItem, [MarshalAs(UnmanagedType.LPWStr)] string pszAssemblyName);
-            [PreserveSig()]
-            int CreateAssemblyScavenger(out object ppAsmScavenger);
-            [PreserveSig()]
-            int InstallAssembly(uint dwFlags, [MarshalAs(UnmanagedType.LPWStr)] string pszManifestFilePath, IntPtr pvReserved);
+            this.assemblyName.GetDisplayName(null, ref size, (uint)AssemblyNameDisplayFlags.ALL);
+            
+            if(size == 0)
+                return "";
+            
+            StringBuilder strongName = new((int)size);
+            
+            this.assemblyName.GetDisplayName(strongName, ref size, (uint)AssemblyNameDisplayFlags.ALL);
+            
+            return strongName.ToString();
         }
     }
 
-    [ComImport(), Guid("CD193BC0-B4BC-11D2-9833-00C04FC31D2E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IAssemblyName
+    internal string/*!*/ CodeBase => this.ReadString(ASM_NAME.CODEBASE_URL);
+
+    public override string ToString()
+    {
+        return this.StrongName;
+    }
+
+    internal string GetLocation()
+    {
+        CreateAssemblyCache(out IAssemblyCache assemblyCache, 0);
+
+        if(assemblyCache == null)
+            return null;
+
+        ASSEMBLY_INFO assemblyInfo = new()
+        {
+            cbAssemblyInfo = (uint)Marshal.SizeOf(typeof(ASSEMBLY_INFO))
+        };
+
+        assemblyCache.QueryAssemblyInfo(ASSEMBLYINFO_FLAG.VALIDATE | ASSEMBLYINFO_FLAG.GETSIZE, this.StrongName, ref assemblyInfo);
+        
+        if(assemblyInfo.cbAssemblyInfo == 0)
+            return null;
+        
+        assemblyInfo.pszCurrentAssemblyPathBuf = new string(new char[assemblyInfo.cchBuf]);
+        assemblyCache.QueryAssemblyInfo(ASSEMBLYINFO_FLAG.VALIDATE | ASSEMBLYINFO_FLAG.GETSIZE, this.StrongName, ref assemblyInfo);
+        String value = assemblyInfo.pszCurrentAssemblyPathBuf;
+        
+        return value;
+    }
+
+    private string/*!*/ ReadString(uint assemblyNameProperty)
+    {
+        uint size = 0;
+        this.assemblyName.GetProperty(assemblyNameProperty, IntPtr.Zero, ref size);
+        if(size == 0 || size > Int16.MaxValue)
+            return String.Empty;
+        IntPtr ptr = Marshal.AllocHGlobal((int)size);
+        this.assemblyName.GetProperty(assemblyNameProperty, ptr, ref size);
+        String str = Marshal.PtrToStringUni(ptr);
+        ////^ assume str != null;
+        Marshal.FreeHGlobal(ptr);
+        return str;
+    }
+
+    private ushort ReadUInt16(uint assemblyNameProperty)
+    {
+        uint size = 0;
+        this.assemblyName.GetProperty(assemblyNameProperty, IntPtr.Zero, ref size);
+        IntPtr ptr = Marshal.AllocHGlobal((int)size);
+        this.assemblyName.GetProperty(assemblyNameProperty, ptr, ref size);
+        ushort value = (ushort)Marshal.ReadInt16(ptr);
+        Marshal.FreeHGlobal(ptr);
+        return value;
+    }
+
+    private byte[]/*!*/ ReadBytes(uint assemblyNameProperty)
+    {
+        uint size = 0;
+        this.assemblyName.GetProperty(assemblyNameProperty, IntPtr.Zero, ref size);
+        IntPtr ptr = Marshal.AllocHGlobal((int)size);
+        this.assemblyName.GetProperty(assemblyNameProperty, ptr, ref size);
+        byte[] value = new byte[(int)size];
+        Marshal.Copy(ptr, value, 0, (int)size);
+        Marshal.FreeHGlobal(ptr);
+        return value;
+    }
+
+    [DllImport("fusion.dll", CharSet = CharSet.Auto)]
+    private static extern int CreateAssemblyCache(out IAssemblyCache ppAsmCache, uint dwReserved);
+
+    private static class ASM_NAME
+    {
+        public const uint PUBLIC_KEY = 0;
+        public const uint PUBLIC_KEY_TOKEN = 1;
+        public const uint HASH_VALUE = 2;
+        public const uint NAME = 3;
+        public const uint MAJOR_VERSION = 4;
+        public const uint MINOR_VERSION = 5;
+        public const uint BUILD_NUMBER = 6;
+        public const uint REVISION_NUMBER = 7;
+        public const uint CULTURE = 8;
+        public const uint PROCESSOR_ID_ARRAY = 9;
+        public const uint OSINFO_ARRAY = 10;
+        public const uint HASH_ALGID = 11;
+        public const uint ALIAS = 12;
+        public const uint CODEBASE_URL = 13;
+        public const uint CODEBASE_LASTMOD = 14;
+        public const uint NULL_PUBLIC_KEY = 15;
+        public const uint NULL_PUBLIC_KEY_TOKEN = 16;
+        public const uint CUSTOM = 17;
+        public const uint NULL_CUSTOM = 18;
+        public const uint MVID = 19;
+        public const uint _32_BIT_ONLY = 20;
+    }
+
+    [Flags]
+    internal enum AssemblyNameDisplayFlags
+    {
+        VERSION = 0x01,
+        CULTURE = 0x02,
+        PUBLIC_KEY_TOKEN = 0x04,
+        PROCESSORARCHITECTURE = 0x20,
+        RETARGETABLE = 0x80,
+        ALL = VERSION | CULTURE | PUBLIC_KEY_TOKEN | PROCESSORARCHITECTURE | RETARGETABLE
+    }
+
+    private class ASSEMBLYINFO_FLAG
+    {
+        private ASSEMBLYINFO_FLAG() { }
+        public const uint VALIDATE = 1;
+        public const uint GETSIZE = 2;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ASSEMBLY_INFO
+    {
+        public uint cbAssemblyInfo;
+        public uint dwAssemblyFlags;
+        public ulong uliAssemblySizeInKB;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string pszCurrentAssemblyPathBuf;
+        public uint cchBuf;
+    }
+
+    [ComImport(), Guid("E707DCDE-D1CD-11D2-BAB9-00C04F8ECEAE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAssemblyCache
     {
         [PreserveSig()]
-        int SetProperty(uint PropertyId, IntPtr pvProperty, uint cbProperty);
+        int UninstallAssembly(uint dwFlags, [MarshalAs(UnmanagedType.LPWStr)] string pszAssemblyName, IntPtr pvReserved, int pulDisposition);
         [PreserveSig()]
-        int GetProperty(uint PropertyId, IntPtr pvProperty, ref uint pcbProperty);
+        int QueryAssemblyInfo(uint dwFlags, [MarshalAs(UnmanagedType.LPWStr)] string pszAssemblyName, ref ASSEMBLY_INFO pAsmInfo);
         [PreserveSig()]
-        int Finalize();
+        int CreateAssemblyCacheItem(uint dwFlags, IntPtr pvReserved, out object ppAsmItem, [MarshalAs(UnmanagedType.LPWStr)] string pszAssemblyName);
         [PreserveSig()]
-        int GetDisplayName(StringBuilder szDisplayName, ref uint pccDisplayName, uint dwDisplayFlags);
+        int CreateAssemblyScavenger(out object ppAsmScavenger);
         [PreserveSig()]
-        int BindToObject(object refIID, object pAsmBindSink, IApplicationContext pApplicationContext, [MarshalAs(UnmanagedType.LPWStr)] string szCodeBase, long llFlags, int pvReserved, uint cbReserved, out int ppv);
-        [PreserveSig()]
-        int GetName(out uint lpcwBuffer, out int pwzName);
-        [PreserveSig()]
-        int GetVersion(out uint pdwVersionHi, out uint pdwVersionLow);
-        [PreserveSig()]
-        int IsEqual(IAssemblyName pName, uint dwCmpFlags);
-        [PreserveSig()]
-        int Clone(out IAssemblyName pName);
+        int InstallAssembly(uint dwFlags, [MarshalAs(UnmanagedType.LPWStr)] string pszManifestFilePath, IntPtr pvReserved);
     }
+}
 
-    [ComImport(), Guid("7C23FF90-33AF-11D3-95DA-00A024A85B51"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IApplicationContext
-    {
-        void SetContextNameObject(IAssemblyName pName);
-        void GetContextNameObject(out IAssemblyName ppName);
-        void Set([MarshalAs(UnmanagedType.LPWStr)] string szName, int pvValue, uint cbValue, uint dwFlags);
-        void Get([MarshalAs(UnmanagedType.LPWStr)] string szName, out int pvValue, ref uint pcbValue, uint dwFlags);
-        void GetDynamicDirectory(out int wzDynamicDir, ref uint pdwSize);
-    }
+[ComImport(), Guid("CD193BC0-B4BC-11D2-9833-00C04FC31D2E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAssemblyName
+{
+    [PreserveSig()]
+    int SetProperty(uint PropertyId, IntPtr pvProperty, uint cbProperty);
+    [PreserveSig()]
+    int GetProperty(uint PropertyId, IntPtr pvProperty, ref uint pcbProperty);
+    [PreserveSig()]
+    int Finalize();
+    [PreserveSig()]
+    int GetDisplayName(StringBuilder szDisplayName, ref uint pccDisplayName, uint dwDisplayFlags);
+    [PreserveSig()]
+    int BindToObject(object refIID, object pAsmBindSink, IApplicationContext pApplicationContext, [MarshalAs(UnmanagedType.LPWStr)] string szCodeBase, long llFlags, int pvReserved, uint cbReserved, out int ppv);
+    [PreserveSig()]
+    int GetName(out uint lpcwBuffer, out int pwzName);
+    [PreserveSig()]
+    int GetVersion(out uint pdwVersionHi, out uint pdwVersionLow);
+    [PreserveSig()]
+    int IsEqual(IAssemblyName pName, uint dwCmpFlags);
+    [PreserveSig()]
+    int Clone(out IAssemblyName pName);
+}
 
-    [ComImport(), Guid("21B8916C-F28E-11D2-A473-00C04F8EF448"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IAssemblyEnum
-    {
-        [PreserveSig()]
-        int GetNextAssembly(out IApplicationContext ppAppCtx, out IAssemblyName ppName, uint dwFlags);
-        [PreserveSig()]
-        int Reset();
-        [PreserveSig()]
-        int Clone(out IAssemblyEnum ppEnum);
-    }
+[ComImport(), Guid("7C23FF90-33AF-11D3-95DA-00A024A85B51"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IApplicationContext
+{
+    void SetContextNameObject(IAssemblyName pName);
+    void GetContextNameObject(out IAssemblyName ppName);
+    void Set([MarshalAs(UnmanagedType.LPWStr)] string szName, int pvValue, uint cbValue, uint dwFlags);
+    void Get([MarshalAs(UnmanagedType.LPWStr)] string szName, out int pvValue, ref uint pcbValue, uint dwFlags);
+    void GetDynamicDirectory(out int wzDynamicDir, ref uint pdwSize);
+}
+
+[ComImport(), Guid("21B8916C-F28E-11D2-A473-00C04F8EF448"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAssemblyEnum
+{
+    [PreserveSig()]
+    int GetNextAssembly(out IApplicationContext ppAppCtx, out IAssemblyName ppName, uint dwFlags);
+    [PreserveSig()]
+    int Reset();
+    [PreserveSig()]
+    int Clone(out IAssemblyEnum ppEnum);
 }
