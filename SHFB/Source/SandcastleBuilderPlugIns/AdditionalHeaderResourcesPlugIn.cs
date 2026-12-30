@@ -2,7 +2,7 @@
 // System  : Sandcastle Help File Builder Plug-Ins
 // File    : AdditionalHeaderResourcesPlugIn.cs
 // Author  : Eric Woodruff  (Eric@EWoodruff.us)
-// Updated : 05/17/2026
+// Updated : 12/30/2026
 // Note    : Copyright 2026, Eric Woodruff, All rights reserved
 //
 // This file contains a plug-in that can be used to add additional header resources to HTML help topics such as
@@ -106,18 +106,29 @@ public sealed class AdditionalHeaderResourcesPlugIn : IPlugIn
 
         // The VS2013 presentation style contains an instance of the component already but we'll insert a
         // second copy with the user-defined resources.  This way, we don't have to search for it specifically
-        // since no other presentation styles use it.  The component is inserted before the previous node which
-        // will be a Shared Content Component instance.  We don't search for it since it can appear elsewhere.
-        // The Resolve Art Links Component is the better choice for determining placement.
-        var resolveArtLinkComponents = config.Descendants("component").Where(
-            c => c.Attribute("id").Value == "Resolve Art Links Component");
+        // since no other presentation styles use it.  The component is inserted before the Resolve Conceptual
+        // Link component which appears in all presentation styles and in MAML and API topic types.
+        var resolveLinksComponents = config.Descendants("component").Where(
+            c => c.Attribute("id").Value == "Resolve Conceptual Links Component");
 
-        foreach(var c in resolveArtLinkComponents)
+        // Update substitution tags in the configuration elements
+        foreach(XElement t in configuration.Elements())
         {
-            c.PreviousNode.AddBeforeSelf(new XElement("component",
+            foreach(XAttribute a in t.Attributes().Where(a => a.Value.Contains("{@")))
+                a.Value = builder.SubstitutionTags.TransformText(a.Value);
+
+            if(t.Value.Contains("{@"))
+                t.Value = builder.SubstitutionTags.TransformText(t.Value);
+        }
+
+        foreach(var c in resolveLinksComponents)
+        {
+            c.AddBeforeSelf(new XElement("component",
                 new XAttribute("id", "Additional Header Resources Component"),
                 configuration.Elements().Select(e => new XElement(e))));
         }
+
+        config.Save(configFile);
     }
     #endregion
 
